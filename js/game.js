@@ -1041,29 +1041,8 @@ function applyTheme() {
 
 
 function generateCode() {
-
-    const chars =
-        "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-
-    let result = "";
-
-    for (
-        let i = 0;
-        i < 6;
-        i++
-    ) {
-
-        result +=
-            chars[
-                Math.floor(
-                    Math.random()
-                    * chars.length
-                )
-            ];
-
-    }
-
-    return result;
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    return Array.from(crypto.getRandomValues(new Uint8Array(6)), b => chars[b % chars.length]).join("");
 
 }
 
@@ -3539,51 +3518,62 @@ function busy(sel, on, label) {
     else { if (b.dataset.label) b.innerHTML = b.dataset.label; delete b.dataset.label; b.disabled = false; b.removeAttribute("aria-busy"); }
 }
 let creating = false;
+const accessDenied = err => /permission[_ ]denied/i.test(err?.code || err?.message || "");
 /* o.vault = HOST PARTY from inside the Anime TCG (main menu): the room starts on ANIME TCG and the player lands on
    its Anime TCG page. Every other way of hosting (the red Host a party button, the guide) lands in the lobby, whatever mode
    the room starts on (the last one used). */
 window.createRoom = async function (o = {}) {
-    if (creating) return;
+    if (creating || joining) return;
     if (needName(() => createRoom(o))) return;
     if (!user) { toast("Still connecting to the server. Try again in a moment."); return; }
     creating = true; sfx("click"); busy("#home .home-cta > .btn", true, "Creating…");
     try {
-        let code = "";
-        for (let t = 0; t < 5; t++) { code = generateCode(); const s = await get(ref(db, "rooms/" + code)); if (!s.exists()) break; }
-        room = code; myPlayer = 1;
         const pref = Object.assign(lobbyPrefs(), o.vault ? { gameType: "cardvault" } : {});
+        const initial = Object.assign({ mode, host: 1, status: "waiting", turn: 1, createdAt: Date.now() }, pref,
+            { player1: Object.assign({ uid: user.uid, ready: false }, profile.public()) });
+        for (let t = 0; t < 5; t++) {
+            const code = generateCode();
+            try {
+                const result = await runTransaction(ref(db, "rooms/" + code), cur => cur ? undefined : initial, { applyLocally: false });
+                if (result.committed) { room = code; myPlayer = 1; break; }
+            } catch (e) { if (!accessDenied(e)) throw e; }
+        }
+        if (!room) throw new Error("Couldn't reserve a room code. Try again.");
         if (o.vault) VAULT.arriveInVault(); else VAULT.landInLobby();
-        await set(ref(db, "rooms/" + room), Object.assign({ mode: mode, host: 1, status: "waiting", turn: 1, winner: null, result: null, createdAt: Date.now() }, pref, { player1: Object.assign({ uid: user.uid, ready: false }, profile.public()) }));
         saveSession(); sfx("join"); openLobby();
     } catch (e) { console.error(e); toast("Could not create the room: " + (e.message || e)); room = ""; myPlayer = null; }
     finally { creating = false; busy("#home .home-cta > .btn", false); }
 };
 let joining = false;
 window.joinRoom = async function () {
-    if (joining) return;
+    if (joining || creating) return;
     const code = $("joinCode").value.trim().toUpperCase();
     if (needName(() => joinRoom())) return;
-    if (code.length !== 6) { toast("Enter a 6-character room code."); $("joinCode").focus(); return; }
+    if (!/^[A-Z0-9]{6}$/.test(code)) { toast("Enter a 6-character room code."); $("joinCode").focus(); return; }
     if (!user) { toast("Still connecting to the server. Try again in a moment."); return; }
     joining = true; sfx("click"); busy("#joinArea .btn", true, "…");
     try {
-        const snapshot = await get(ref(db, "rooms/" + code));
-        if (!snapshot.exists()) { toast("Room not found. Check the code."); return; }
-        if (roomClosed(snapshot.val())) { toast(snapshot.val().closed ? "That room was closed by its host." : "Room not found. Check the code."); return; }
-        const data = snapshot.val();
-        for (const i of SLOTS) {        // coming back to a room you're already in = rejoin
-            const p = data["player" + i];
-            if (p && p.uid === user.uid) {
-                room = code; myPlayer = i;
-                await update(ref(db, "rooms/" + code + "/player" + i), Object.assign({ left: null }, profile.public()));
-                saveSession(); openLobby(); toast("Welcome back!"); return;
-            }
+        // Before joining, only our own seat and empty slots are readable.
+        const seat = i => ref(db, "rooms/" + code + "/player" + i);
+        const slots = await Promise.all(SLOTS.map(async i => {
+            try {
+                const p = (await get(seat(i))).val();
+                return !p ? "empty" : p.uid === user.uid ? "mine" : "taken";
+            } catch (e) { if (accessDenied(e)) return "taken"; throw e; }
+        }));
+        if (slots.every(s => s === "empty")) { toast("Room not found. Check the code."); return; }
+        const mine = slots.indexOf("mine");
+        if (mine !== -1) {
+            await update(seat(SLOTS[mine]), Object.assign({ left: null }, profile.public()));
+            room = code; myPlayer = SLOTS[mine];
+            saveSession(); openLobby(); toast("Welcome back!"); return;
         }
-        if (activeSlots(data).length >= ROOM_MAX) { toast("This room is full (" + ROOM_MAX + " players)."); return; }
         for (const slot of SLOTS) {
-            if (data["player" + slot]) continue;
-            const res = await runTransaction(ref(db, "rooms/" + code + "/player" + slot), cur => cur ? undefined : Object.assign({ uid: user.uid, ready: false }, profile.public()));
-            if (res.committed) { room = code; myPlayer = slot; saveSession(); sfx("join"); openLobby(); return; }
+            if (slots[slot - 1] !== "empty") continue;
+            try {
+                const res = await runTransaction(seat(slot), cur => cur ? undefined : Object.assign({ uid: user.uid, ready: false }, profile.public()), { applyLocally: false });
+                if (res.committed) { room = code; myPlayer = slot; saveSession(); sfx("join"); openLobby(); return; }
+            } catch (e) { if (!accessDenied(e)) throw e; } // another player took this seat
         }
         toast("This room is full.");
     } catch (e) { console.error(e); toast("Couldn't join: " + (e.message || e)); }
@@ -3926,7 +3916,10 @@ window.startGame = async function () {
     const req = modeReq(d); if (!req.ok) { toast(req.msg); return; }
     saveLobbyPrefs(d);
     const sb = $("startButton"); sb.disabled = true;
-    try { return await startMode(d); } finally { setTimeout(() => { if (sb) sb.disabled = false; }, 800); }
+    try { return await startMode(d); } finally {
+        // A previous match's timer must not enable START while a new mode is loading.
+        setTimeout(() => { if (currentRoomData === d && d.status === "waiting") lobbyRefresh(); }, 800);
+    }
 };
 /* START for the room's mode (the lobby button and modeLaunch both come here) */
 function startMode(d) {
@@ -4110,7 +4103,6 @@ window.closeRoom = async function () {
         goHome("Room closed.");
     } else goHome(navigator.onLine ? "Couldn't reach the server, so the room may stay open until the others leave." : "You're offline: the room is deleted as soon as you're back online (keep this tab open).");
 };
-const roomClosed = d => !d || d.closed === true || !SLOTS.some(i => d["player" + i] && !d["player" + i].left);
 
 /* ---------- the one room listener + router ---------- */
 let roomUnsubs = [], listeningRoom = "";
@@ -4137,6 +4129,8 @@ function listenToRoom() {
         NP.npSync(d);        // Night Party: prep, host takeover, the end-of-night bonus, the HUD chip
         hostDuties(d);
         route(d);
+    }, err => {
+        if (!exiting && accessDenied(err)) goHome("You no longer have access to this room.");
     }));
     // Classic guesses: the player whose secret is being guessed validates it with their own private data.
     const guessRef = ref(db, "rooms/" + room + "/guess");
