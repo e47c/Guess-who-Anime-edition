@@ -101,24 +101,26 @@ export const feudOver = d => !d.feud || d.feud.phase === "over";
 
 /* ---------------- moves ---------------- */
 let busy = false;
-async function move(a, quiet) {
+async function move(a) {
     if (busy) return false; busy = true;
     let err = null;
     try {
         await X.runTransaction(X.ref(X.db, "rooms/" + X.room() + "/feud"), cur => {
-            if (!cur) return cur;
+            if (!cur) { err = "stale"; return; }
             err = act(cur, Object.assign({ by: X.me() }, a), { board: stateBoard(LIB, cur), present: presentIn(X.data()), now: srvNow() });
             return err ? undefined : cur;
         });
     } catch (e) { console.error(e); err = "Couldn't send that. Try again."; }
     busy = false;
-    if (err && err !== "stale" && !quiet) { feedback(err, "warn"); X.sfx("toggle"); return false; }
+    if (err && err !== "stale") { feedback(err, "warn"); X.sfx("toggle"); return false; }
     return !err;
 }
-function buzz() {
+async function buzz() {
     const b = $("fdBuzzBtn"); if (!b || b.disabled) return;
     b.disabled = true; b.classList.add("hit"); X.sfx("showBuzzIn");
-    move({ k: "buzz" }, true);
+    if (!await move({ k: "buzz" }) && b.isConnected) {
+        b.disabled = false; b.classList.remove("hit");
+    }
 }
 
 /* ---------------- host duties: the clock, the next round, players who left ---------------- */
@@ -213,18 +215,22 @@ function teamPanel(d, s, k) {
     });
     p.appendChild(ul);
 }
-function rowEl(s, a, i, revealedBy, over) {
+// A flipped-away face can still be copied or dragged. Keep closed rows number-only.
+function rowEl(i) {
     const li = el("li", "fd-row"); li.dataset.i = i;
-    const inner = el("div", "fd-flip"), front = el("div", "fd-front"), back = el("div", "fd-back");
+    const inner = el("div", "fd-flip"), front = el("div", "fd-front");
     front.append(el("span", "fd-num", String(i + 1)));
+    inner.appendChild(front); li.appendChild(inner);
+    return li;
+}
+function revealRow(li, s, a, by) {
+    const back = el("div", "fd-back");
     if (a.c) back.appendChild(img(a.c, "fd-face"));
     const txt = el("span", "fd-ans", a.t);
     if (a.s && a.s !== "any" && arr(s.series).length > 1) txt.appendChild(el("small", null, label(a.s)));
     back.append(txt, el("b", "fd-pts", String(a.p)));
-    inner.append(front, back); li.appendChild(inner);
-    if (revealedBy) li.classList.add("open", "by-" + revealedBy);
-    else if (over) li.classList.add("open", "unclaimed");
-    return li;
+    li.firstElementChild.appendChild(back);
+    li.classList.add("open", by ? "by-" + by : "unclaimed");
 }
 function renderStudio(d, s) {
     const board = stateBoard(LIB, s) || [], g = guessTeam(s), mine = myTeam(s), pr = presentIn(d), who = actorOf(s, pr);
@@ -242,17 +248,31 @@ function renderStudio(d, s) {
     teamPanel(d, s, "A"); teamPanel(d, s, "B");
     $("fdStrikes").querySelectorAll("i").forEach((x, i) => x.classList.toggle("on", i < (Number(s.strikes) || 0)));
     $("fdStrikes").classList.toggle("steal", s.phase === "steal");
-    if (!$("fdPot").dataset.anim) $("fdPot").textContent = String(s.bank || 0);
+    const pot = $("fdPot"), bank = String(s.bank || 0);
+    if (pot.dataset.bank !== bank) { pot.dataset.bank = bank; pot.textContent = bank; }
     const bEl = $("fdBoard"), over = s.phase === "reveal" || s.phase === "over";
-    if (bEl.dataset.k !== s.q.key + ":" + s.round) {
+    const fresh = bEl.dataset.k !== s.q.key + ":" + s.round;
+    if (fresh) {
         bEl.dataset.k = s.q.key + ":" + s.round; bEl.innerHTML = "";
         bEl.classList.toggle("two", board.length > 5);
-        board.forEach((a, i) => bEl.appendChild(rowEl(s, a, i, (s.rev || {})[i], over)));
-    } else board.forEach((a, i) => {
-        const li = bEl.children[i]; if (!li) return;
+        board.forEach((a, i) => bEl.appendChild(rowEl(i)));
+    }
+    board.forEach((a, i) => {
+        let li = bEl.children[i]; if (!li) return;
         const by = (s.rev || {})[i];
-        if (by && !li.classList.contains("by-" + by)) { li.classList.remove("unclaimed"); li.classList.add("open", "by-" + by); }
-        else if (!by && over && !li.classList.contains("open")) setTimeout(() => li.classList.add("open", "unclaimed"), 140 * i);
+        if (li.classList.contains("open")) {
+            if (by ? li.classList.contains("by-" + by) : over && li.classList.contains("unclaimed")) return;
+            // A local transaction was rolled back or the winning team changed.
+            const closed = rowEl(i); li.replaceWith(closed); li = closed;
+        }
+        if (!by && over && !fresh) {
+            if (!li._reveal) li._reveal = setTimeout(() => {
+                if (li.isConnected) revealRow(li, s, a, null);
+            }, 140 * i);
+        } else {
+            clearTimeout(li._reveal); li._reveal = 0;
+            if (by || over) revealRow(li, s, a, by);
+        }
     });
     renderStudioIO(d, s, who, g, mine);
 }
@@ -301,8 +321,12 @@ function renderStudioIO(d, s, who, g, mine) {
             const r = el("div", "fd-dec-btns");
             const pl = el("button", "fd-dec play"); pl.type = "button"; pl.append(el("b", null, "PLAY"), el("small", null, "Answer the rest of the board"));
             const pa = el("button", "fd-dec pass"); pa.type = "button"; pa.append(el("b", null, "PASS"), el("small", null, "Make them play, wait for the steal"));
-            pl.onclick = () => { pl.disabled = pa.disabled = true; window.fdDecide(true); };
-            pa.onclick = () => { pl.disabled = pa.disabled = true; window.fdDecide(false); };
+            const decide = async play => {
+                pl.disabled = pa.disabled = true;
+                if (!await window.fdDecide(play)) pl.disabled = pa.disabled = false;
+            };
+            pl.onclick = () => decide(true);
+            pa.onclick = () => decide(false);
             r.append(pl, pa); box.appendChild(r);
         } else box.appendChild(el("p", "fd-wait", TEAM[s.ctrl].name + " is deciding: play or pass…"));
         io.appendChild(box); return;
@@ -335,7 +359,9 @@ function studioEvent(d, s, ev) {
         const li = $("fdBoard").children[ev.i], a = board[ev.i]; if (!li || !a) return;
         X.sfx(ev.top ? "showTop" : "showDing"); li.classList.add("pop"); setTimeout(() => li.classList.remove("pop"), 900);
         const r = li.getBoundingClientRect(); X.burstText("+" + a.p, r.left + r.width - 30, r.top + r.height / 2, ev.team === "A" ? "#ff5050" : "#f0c869");
-        const pot = $("fdPot"); pot.dataset.anim = "1"; X.countUp(pot, Math.max(0, (s.bank || 0) - a.p), s.bank || 0, 600); setTimeout(() => { delete pot.dataset.anim; }, 650);
+        // A newer bank value detaches the animation so it can't overwrite a steal or reset.
+        const counter = el("span"); $("fdPot").replaceChildren(counter);
+        X.countUp(counter, Math.max(0, (s.bank || 0) - a.p), s.bank || 0, 600);
         if (ev.top) banner("TOP ANSWER!", a.t, TEAM[ev.team].cls);
         feedback(name(ev.by) + ": " + a.t + "! +" + a.p + (ev.face && !ev.top ? " (#" + (ev.i + 1) + " on the board)" : ""), "hit");
     } else if (ev.k === "miss") {
