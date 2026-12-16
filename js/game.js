@@ -4043,6 +4043,7 @@ window.backToLobby = async function (skipConfirm) {
 /* ---------- leave / close ---------- */
 function goHome(notice) {
     exiting = true; VAULT.roomSync(null);
+    try { localStorage.removeItem(gwPickKey()); } catch (e) {}
     const unarmed = stopPresence(true);
     if (roomUnsubs.length) { roomUnsubs.forEach(f => { try { f(); } catch (e) {} }); roomUnsubs = []; }
     if (unsubReveal) { unsubReveal(); unsubReveal = null; }
@@ -4156,9 +4157,9 @@ function listenToRoom() {
                 correct = String(d.hb["p" + guess.player]) === String(guess.characterId);
                 if (!correct) { await update(ref(db, "rooms/" + room), { guess: null, turn: Number(guess.player) === 1 ? 2 : 1, ["hb/wrong/w" + Date.now()]: { p: Number(guess.player), c: guess.characterId } }); return; }
             } else {
-                const secretSnapshot = await get(ref(db, "rooms/" + room + "/private/" + user.uid + "/secret"));
-                if (!secretSnapshot.exists()) throw new Error("Your secret character could not be found.");
-                correct = String(secretSnapshot.val().id) === String(guess.characterId);
+                const secret = gwPick(d);
+                if (!secret) throw new Error("Your pick is unavailable. Return to the lobby and restart the match.");
+                correct = String(secret.id) === String(guess.characterId);
             }
             const winner = correct ? Number(guess.player) : Number(myPlayer), loser = gwOther(d, winner);
             const wn = pNode(d, winner) || {}, ln = pNode(d, loser) || {}, streak = (Number(wn.streak) || 0) + 1;
@@ -4323,6 +4324,18 @@ function route(d) {
 /* =========================================
    GUESS WHO: SECRET PICK
 ========================================= */
+// The room listener receives every child, including any "private" subtree.
+// Keep the pick in the duelist's browser across reloads. Only publish it at the verdict.
+const gwPickKey = () => "gw_pick_" + room + "_" + user.uid;
+function gwPick(d) {
+    try {
+        const saved = JSON.parse(localStorage.getItem(gwPickKey()));
+        if (saved && saved.matchId === d.matchId)
+            return arr(d.board).find(c => c.id === saved.id && c.image === saved.image);
+    } catch (e) {}
+    // A game already in progress when the player upgraded may have a legacy pick.
+    return d.private?.[user.uid]?.secret;
+}
 function showSecretScreen(d) {
     resultShown = false; lastSfxTurn = null; showOnly("secret");
     const grid = $("secretGrid"); grid.innerHTML = "";
@@ -4334,7 +4347,11 @@ function showSecretScreen(d) {
     vs.innerHTML = ""; vs.append(playerChip(d, Number(myPlayer)), hbEl("i", "vs-x", "VS"), playerChip(d, opp));
     $("confirmSecret").classList.remove("hidden"); $("confirmSecret").disabled = true;
     const me = pNode(d, myPlayer);
-    if (me && me.ready) { waitForBothPlayers(); return; }       // refreshed after already picking
+    if (me && me.ready) {
+        const pick = gwPick(d);
+        selectedSecret = pick ? board.findIndex(c => c.id === pick.id) : null;
+        waitForBothPlayers(); return;
+    }
     board.forEach((character, index) => {
         const card = document.createElement("div");
         card.className = "secret-card"; card.style.setProperty("--i", index % 24); card.tabIndex = 0; card.setAttribute("role", "button");
@@ -4349,14 +4366,20 @@ function showSecretScreen(d) {
     });
 }
 window.confirmSecret = async function () {
-    if (selectedSecret === null) return;
+    if (selectedSecret === null || $("confirmSecret").disabled || currentRoomData?.status !== "selecting") return;
     const secret = board[selectedSecret]; if (!secret) return;
     $("confirmSecret").disabled = true;
     try {
-        await set(ref(db, "rooms/" + room + "/private/" + user.uid), { secret: secret });
+        localStorage.setItem(gwPickKey(), JSON.stringify({ matchId: currentRoomData.matchId, id: secret.id, image: secret.image }));
         await set(ref(db, "rooms/" + room + "/player" + myPlayer + "/ready"), true);
         sfx("stamp"); waitForBothPlayers();
-    } catch (e) { console.error(e); toast("Couldn't lock in your character. Try again."); $("confirmSecret").disabled = false; }
+    } catch (e) {
+        console.error(e);
+        toast(e.name === "QuotaExceededError" || e.name === "SecurityError"
+            ? "Your browser couldn't save the pick. Check site storage before retrying."
+            : "Couldn't lock in your character. Try again.");
+        $("confirmSecret").disabled = false;
+    }
 };
 // (the room router starts the match once both secrets are in; no extra listener here)
 function waitForBothPlayers() {
@@ -4398,17 +4421,14 @@ function showGameScreen(data) {
     updateGameHeader(data);
     gwMineRender(data);
 }
-/* "Your Character": the duelist's own secret beside the board all match. Read from their own private/ node once per match,
-   so it survives a refresh; the opponent's pick is never fetched. */
+/* "Your Character": the duelist's own pick beside the board. */
 let mySecret = null, mySecretKey = "";
 function gwMineRender(d) {
     const box = $("gwMine"); if (!box || !d) return;
     const key = room + ":" + (d.matchId || "") + ":" + myPlayer;
     if (mySecretKey !== key) {
-        mySecretKey = key; mySecret = null; box.innerHTML = ""; box.dataset.img = ""; box.classList.add("hidden");
-        get(ref(db, "rooms/" + room + "/private/" + user.uid + "/secret"))
-            .then(s => { if (mySecretKey === key && s.exists()) { mySecret = s.val(); gwMineRender(currentRoomData || d); } }).catch(() => {});
-        return;
+        mySecretKey = key; mySecret = gwPick(d); box.innerHTML = ""; box.dataset.img = ""; box.classList.add("hidden");
+        if (!mySecret) toast("Your pick is unavailable. Return to the lobby and restart the match.");
     }
     if (!mySecret || box.dataset.img === mySecret.image) return;
     box.dataset.img = mySecret.image; box.innerHTML = "";
@@ -4452,7 +4472,7 @@ function applyPrank(card) {
     }
 }
 function suspectsLeft() { return document.querySelectorAll("#board .card:not(.eliminated)").length; }
-/* each duelist's crossed-out cards go to gw/elim/p<slot> so spectators can follow both boards live (secrets never leave private/) */
+/* Each duelist's crossed-out cards go to gw/elim/p<slot> so spectators can follow both boards live. */
 let gwElimT = 0;
 function gwElimPush() {
     clearTimeout(gwElimT);
@@ -4537,8 +4557,8 @@ window.gwPickDuelist = function (i) {
 };
 
 /* ---------- spectators: both boards live, never a secret ----------
-   Spectators only read the public board and each duelist's crossed-out list (gw/elim). They never fetch
-   private/, never get the end-of-match reveal and the accused card is not marked for them. */
+   The spectator screen shows the public board and each duelist's crossed-out list (gw/elim).
+   It does not display the end-of-match reveal or mark the accused card. */
 let specSig = "", specIntro = null;
 function showGwSpec(d) {
     const wasHidden = $("gwSpec").classList.contains("hidden");
@@ -4740,8 +4760,8 @@ async function showResultScreen(data) {
     });
     // Each player reveals their own secret only after the match ends.
     try {
-        const snap = await get(ref(db, "rooms/" + room + "/private/" + user.uid + "/secret"));
-        if (snap.exists()) await set(ref(db, "rooms/" + room + "/revealed/player" + myPlayer), snap.val());
+        const pick = gwPick(data);
+        if (pick) await set(ref(db, "rooms/" + room + "/revealed/player" + myPlayer), pick);
     } catch (error) { console.error("Could not reveal your character:", error); }
     if (unsubReveal) unsubReveal();
     unsubReveal = onValue(ref(db, "rooms/" + room + "/revealed"), snapshot => {
@@ -4782,7 +4802,7 @@ window.rematch = async function (quick) {
     if (seats.some(s => !pNode(d, s) || pNode(d, s).left)) { toast("Your opponent left. Head back to the lobby to pick a new match."); return; }
     const first = Number(d.winner) ? gwOther(d, d.winner) : seats[0];      // the loser opens the next case
     const upd = { status: "selecting", board: pickBalanced(keys, size).map((image, i) => ({ id: "c" + i, image })), boardSize: size, animes: keys,
-        winner: null, result: null, guessedCharacter: null, finishedAt: null, guess: null, revealed: null, turn: first, "gw/first": first, "gw/tc": null, "gw/elim": null, matchId: Date.now() };
+        winner: null, result: null, guessedCharacter: null, finishedAt: null, guess: null, revealed: null, private: null, turn: first, "gw/first": first, "gw/tc": null, "gw/elim": null, matchId: Date.now() };
     seats.forEach(s => { upd["player" + s + "/ready"] = false; });
     try { await update(ref(db, "rooms/" + room), upd); } catch (e) { console.error(e); toast("Could not start the rematch."); }
 };
