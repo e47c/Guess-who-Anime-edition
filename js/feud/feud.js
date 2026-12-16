@@ -109,7 +109,7 @@ async function move(a) {
             if (!cur) { err = "stale"; return; }
             err = act(cur, Object.assign({ by: X.me() }, a), { board: stateBoard(LIB, cur), present: presentIn(X.data()), now: srvNow() });
             return err ? undefined : cur;
-        });
+        }, { applyLocally: false }); // Show the next input only once this move is confirmed.
     } catch (e) { console.error(e); err = "Couldn't send that. Try again."; }
     busy = false;
     if (err && err !== "stale") { feedback(err, "warn"); X.sfx("toggle"); return false; }
